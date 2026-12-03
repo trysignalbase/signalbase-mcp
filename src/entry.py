@@ -1726,6 +1726,30 @@ async def _call_api(endpoint: str, params: dict, api_key: str) -> dict:
     return data
 
 
+async def _post_api(endpoint: str, body: dict, api_key: str, operation_id: str) -> dict:
+    """Make an authenticated, idempotent POST to the Signalbase API.
+
+    Same return shape as _call_api. The Idempotency-Key lets a caller repeat a
+    call whose response was lost without being charged twice."""
+    resp = await fetch(f"{_current_api_base()}{endpoint}", to_js({
+        "method": "POST",
+        "headers": {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Idempotency-Key": operation_id,
+        },
+        "body": json.dumps(body),
+    }, dict_converter=Object.fromEntries))
+    text = await resp.text()
+    try:
+        data = json.loads(text)
+    except Exception:
+        data = {"raw": text}
+    if not resp.ok:
+        return {"error": True, "status": resp.status, "body": data}
+    return data
+
+
 async def _call_recruiting_v3(tool, arguments, api_key, operation_id, request_adapter=False):
     from recruiting_contract import CONTRACT, REQUEST_CONTRACT
     # Preview exists only at the structured app route, including when the
@@ -4392,6 +4416,40 @@ def _v3_collect_people_tool():
     }
 
 
+FIND_EMAIL_OPERATION_ID = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+
+def _v3_find_email_tool():
+    return {
+        "name": "find_email",
+        "description": (
+            "Find one person's work email. Pass linkedin_url (search_people returns it for every person), or full_name with a real surname together with company_domain. "
+            "Several email-finder vendors are asked one after another and each address is checked against the mail server before it is returned. "
+            "status verified: the mailbox was confirmed; the only status that costs credits (2), charged once per person: asking again for someone already held is free (already_held true). "
+            "catch_all and unverified: an address was found that nobody could confirm; say so when you pass it on, never call it verified. "
+            "not_found, suppressed (the person opted out) and unavailable return no address; never construct one from a name and a domain. "
+            "email_on_company_domain false means the address is at another employer than the company asked about. "
+            "One person per call, up to 50 seconds. If a call times out or its response is lost, repeat it with the same operation_id: the saved result comes back and nothing is charged twice. No outreach is sent."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "linkedin_url": {"type": "string", "description": "The person's LinkedIn profile URL, e.g. https://www.linkedin.com/in/sarah-klein."},
+                "full_name": {"type": "string", "description": "Full name with surname, e.g. 'Sarah Klein'. 'Sarah K.' is not enough. Needs company_domain."},
+                "company_domain": {"type": "string", "description": "The company's website domain, e.g. acme.com."},
+                "operation_id": {"type": "string", "description": "Optional retry key, 8-128 letters, digits, '_' or '-'. Reuse it to repeat a call safely."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+    }
+
+
+def _v3_contact_tools():
+    """Lookups of one person's contact details, on every v3 profile."""
+    return [_v3_find_email_tool()]
+
+
 AGENT_HOST_PROFILES = {"v3", "recruiting_v3", "recruiting_v3_request", "monitoring_v3"}
 AGENT_RESOURCE_URI = "signalbase://agents/v3/guide"
 
@@ -4406,9 +4464,9 @@ def _tools_for_profile(profile):
         from recruiting_v3 import tools as v3_tools
         tools = v3_tools(profile in {"v3", "recruiting_v3_request"})
         if profile in V3_UNIFIED_PROFILES:
-            tools = [*tools, _v3_people_tool(), _v3_collect_people_tool(), *_monitoring_tools()]
+            tools = [*tools, _v3_people_tool(), _v3_collect_people_tool(), *_v3_contact_tools(), *_monitoring_tools()]
         elif profile == "recruiting_v3_request":
-            tools = [*tools, _v3_people_tool(), _v3_collect_people_tool()]
+            tools = [*tools, _v3_people_tool(), _v3_collect_people_tool(), *_v3_contact_tools()]
         return [*tools, *_agent_tools()]
     if profile == "hr_recruiting":
         return _recruiting_tools()
@@ -4517,6 +4575,44 @@ async def _handle_jsonrpc(request_body: dict, api_key: str, profile: str = "clas
             failed["_meta"] = {"usage": {"api_calls": 1, "credits_used": debit if known else None, "credits_known": known}}
             return {"jsonrpc": "2.0", "id": req_id, "result": failed}
         return {"jsonrpc": "2.0", "id": req_id, "result": _success_result(payload, verbose=False, group_by_company=False)}
+    if profile in (*V3_UNIFIED_PROFILES, "recruiting_v3_request") and method == "tools/call" and params.get("name") == "find_email":
+        arguments = params.get("arguments") or {}
+        try:
+            _validate_tool_arguments(_v3_find_email_tool(), arguments, allow_unknown=False)
+            person = {name: arguments[name].strip() for name in ("linkedin_url", "full_name", "company_domain") if isinstance(arguments.get(name), str) and arguments[name].strip()}
+            if "linkedin_url" not in person and not ("full_name" in person and "company_domain" in person):
+                raise WorkflowError("Pass linkedin_url, or full_name together with company_domain.")
+            import uuid
+            operation_id = arguments.get("operation_id") or uuid.uuid4().hex
+            if not FIND_EMAIL_OPERATION_ID.match(operation_id):
+                raise WorkflowError("operation_id must contain 8-128 letters, digits, underscores or hyphens.")
+            if not api_key:
+                raise WorkflowError("An authenticated Signalbase API key is required.")
+        except WorkflowError as error:
+            failed = _error_result(str(error))
+            failed["_meta"] = {"usage": {"api_calls": 0, "credits_used": 0}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": failed}
+        retry = f" Repeat the call with operation_id {operation_id}: nothing is charged twice."
+        try:
+            payload = await _post_api("/people/email", person, api_key, operation_id)
+        except Exception as error:
+            failed = _error_result(f"Email lookup request failed ({type(error).__name__}); the outcome is unknown.{retry}")
+            failed["_meta"] = {"usage": {"api_calls": 1, "credits_used": None, "credits_known": False}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": failed}
+        if not isinstance(payload, dict) or payload.get("error") is True or not isinstance(payload.get("data"), dict):
+            status = payload.get("status") if isinstance(payload, dict) else None
+            # The app answers 4xx before any vendor is asked: nothing was reserved or charged.
+            refused = isinstance(status, int) and 400 <= status < 500 and status != 409
+            message = _format_api_error(payload) if isinstance(payload, dict) and payload.get("error") is True else "Email lookup returned an unreadable response."
+            failed = _error_result(message + ("" if refused else retry))
+            failed["_meta"] = {"usage": {"api_calls": 1, "credits_used": 0, "credits_known": True} if refused else {"api_calls": 1, "credits_used": None, "credits_known": False}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": failed}
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        debit = meta.get("creditsUsed")
+        known = isinstance(debit, int) and not isinstance(debit, bool) and debit >= 0
+        result = _success_result({**payload["data"], "credits_used": debit if known else None, "operation_id": meta.get("operationId") or operation_id})
+        result["_meta"] = {"usage": {"api_calls": 1, "credits_used": debit if known else None, "credits_known": known}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
     if profile in (*V3_UNIFIED_PROFILES, "recruiting_v3_request") and method == "tools/list":
         # recruiting_v3 answers tools/list inside its own handler, so the union
         # has to be applied here.
